@@ -4,9 +4,7 @@ import json
 import os
 import re
 from datetime import datetime, timedelta, timezone
-from urllib.error import HTTPError, URLError
-from urllib.parse import urlencode, urlsplit
-from urllib.request import HTTPRedirectHandler, build_opener
+from urllib.parse import urlsplit
 
 import httpx
 from fastapi import APIRouter, HTTPException, Request
@@ -29,11 +27,6 @@ CURATED = {
     "darshan-khandelwal": "https://www.linkedin.com/in/darshan-khandelwal-6b405b228/",
     "hackingly": "https://www.linkedin.com/company/hackingly/",
 }
-
-
-class NoRedirect(HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        return None
 
 
 class EnrichmentAccessError(HTTPException):
@@ -316,24 +309,30 @@ def retrieve(company, slug, key, expected=None):
         else ("https://api.enrichmentapi.io/person", "profile_id", "in")
     )
     source = f"https://www.linkedin.com/{prefix}/{slug}/"
-    query = urlencode({param: slug, "api_key": key})
     try:
-        with build_opener(NoRedirect()).open(f"{endpoint}?{query}", timeout=45) as response:
-            body = response.read(2_000_001)
-        if len(body) > 2_000_000:
-            raise HTTPException(502, "The enrichment response exceeded the size limit.")
+        with httpx.stream("GET", endpoint, params={param: slug, "api_key": key},
+                          timeout=httpx.Timeout(45, connect=8), follow_redirects=False) as response:
+            response.raise_for_status()
+            body = bytearray()
+            for chunk in response.iter_bytes(chunk_size=65536):
+                body.extend(chunk)
+                if len(body) > 2_000_000:
+                    raise HTTPException(502, "The enrichment response exceeded the size limit.")
         data = json.loads(body)
-    except HTTPError as error:
-        if error.code in (404, 410):
+    except httpx.HTTPStatusError as error:
+        status = error.response.status_code
+        if status in (404, 410):
             raise HTTPException(404, "The provider could not find this profile.") from None
-        if error.code == 429:
+        if status == 429:
             raise HTTPException(429, "The provider is busy. Try again later.") from None
-        if error.code in (401, 402, 403):
+        if status in (401, 402, 403):
             raise EnrichmentAccessError() from None
-        if error.code in (408, 504):
+        if status in (408, 504):
             raise HTTPException(504, "The provider timed out. Try again later.") from None
         raise HTTPException(502, "The enrichment provider could not complete the request.") from None
-    except (URLError, TimeoutError, ValueError):
+    except httpx.TimeoutException:
+        raise HTTPException(504, "The provider timed out. Try again later.") from None
+    except (httpx.RequestError, ValueError):
         raise HTTPException(502, "The enrichment provider is temporarily unavailable.") from None
     if isinstance(data, list) and len(data) == 1:
         data = data[0]
