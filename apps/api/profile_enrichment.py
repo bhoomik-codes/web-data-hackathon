@@ -294,10 +294,21 @@ def verify_company(data, expected):
             raise HTTPException(422, "The LinkedIn match could not be verified against the company name and location.")
 
 
+def verify_profile(data, company, expected):
+    if company:
+        verify_company(data, expected)
+    elif expected:
+        name = text_value(data.get("name") or data.get("fullName"))
+        if not name:
+            name = " ".join(text_value(data.get(key)) for key in ("first_name", "last_name"))
+        if not search_words(name) or search_words(name) != search_words(expected.name):
+            raise HTTPException(422, "The LinkedIn profile name does not match this founder.")
+
+
 def retrieve_scrapingdog(company, slug, expected=None):
     prefix = "company" if company else "in"
     data = scrapingdog_profile(company, slug)
-    verify_company(data, expected)
+    verify_profile(data, company, expected)
     return structured_profile(data, company, f"https://www.linkedin.com/{prefix}/{slug}/")
 
 
@@ -341,11 +352,11 @@ def retrieve(company, slug, key, expected=None):
     identity = data.get("company_link" if company else "linkedin_url")
     if linkedin_id(identity, prefix) != slug:
         raise HTTPException(502, "The provider did not return a matching profile.")
-    verify_company(data, expected)
+    verify_profile(data, company, expected)
     return structured_profile(data, company, source)
 
 
-def enrich(entity_id):
+def enrich(entity_id, linkedin_url=None):
     with Session.begin() as db:
         entity = db.get(Entity, entity_id)
         if not entity or not entity.published:
@@ -356,24 +367,33 @@ def enrich(entity_id):
         if not locked:
             raise HTTPException(409, "Enrichment is already running for this profile. Try again shortly.")
         state = profile_state(db, entity)
-        if not state or not (state[1] or SCRAPINGDOG_KEY):
+        if not state:
             raise HTTPException(422, "A source-checked LinkedIn profile is required.")
         company, slug, saved = state
+        prefix = "company" if company else "in"
+        if linkedin_url is not None:
+            submitted = linkedin_id(linkedin_url, prefix)
+            if not submitted:
+                raise HTTPException(422, f"Enter a valid HTTPS LinkedIn /{prefix}/ profile URL.")
+            if slug and submitted != slug:
+                raise HTTPException(422, "This record already has a different verified LinkedIn profile.")
+            slug = submitted
         cached = view_state(state)
         key = os.getenv("ENRICHMENT_API_KEY", "").strip()
         if cached["fresh"]:
             return cached
         discovered = not slug
-        if discovered:
+        if discovered and SCRAPINGDOG_KEY:
             try:
                 slug = discover_company(entity) if company else discover_founder(db, entity)
             except ProviderFailure:
                 raise HTTPException(502, "LinkedIn discovery is temporarily unavailable.") from None
-            if not slug:
-                raise HTTPException(422, "No unambiguous LinkedIn profile match was found.")
+        if not slug:
+            raise HTTPException(422, {"code": "linkedin_url_required",
+                                     "message": "No matching LinkedIn profile was found. Enter the profile URL to continue."})
         if not SCRAPINGDOG_KEY and not key:
             raise HTTPException(503, "Profile enrichment is not configured.")
-        expected = entity if company and discovered else None
+        expected = entity if linkedin_url is not None or company and discovered else None
         sections = None
         provider = "EnrichmentAPI"
         if key:
@@ -391,7 +411,8 @@ def enrich(entity_id):
             saved = EnrichmentSnapshot(entity_id=entity_id, channel=CHANNEL)
             db.add(saved)
         saved.fetched_at = datetime.now(timezone.utc)
-        saved.results = [{"profile_id": slug, "sections": sections, "provider": provider}]
+        saved.results = [{"profile_id": slug, "linkedin_url": f"https://www.linkedin.com/{prefix}/{slug}/",
+                          "sections": sections, "provider": provider}]
         return view_state((company, slug, saved))
 
 
@@ -401,4 +422,7 @@ async def enrich_profile(request: Request):
     entity_id = form.get("entity_id")
     if not isinstance(entity_id, str) or not re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", entity_id):
         raise HTTPException(422, "Invalid profile identifier.")
-    return await run_in_threadpool(enrich, entity_id)
+    linkedin_url = form.get("linkedin_url")
+    if linkedin_url is not None and (not isinstance(linkedin_url, str) or len(linkedin_url) > 2048):
+        raise HTTPException(422, "Invalid LinkedIn profile URL.")
+    return await run_in_threadpool(enrich, entity_id, linkedin_url.strip() if linkedin_url is not None else None)
