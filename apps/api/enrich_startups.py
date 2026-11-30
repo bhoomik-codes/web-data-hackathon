@@ -12,10 +12,9 @@ from sqlalchemy.dialects.postgresql import insert
 from database import Session
 from models import EnrichmentSnapshot, Entity
 from research import SCRAPINGDOG_KEY
-from research_worker import ProviderFailure, provider_get, safe_url
+from research_worker import BASE as SCRAPINGDOG_BASE, ProviderFailure, provider_get, safe_url
 
 CHANNELS = ("google", "linkedin", "instagram", "x")
-BASE = "https://api.scrapingdog.com"
 CURATED = {
     "scrapingdog": {
         "linkedin": "https://www.linkedin.com/company/scrapingdog/",
@@ -39,8 +38,8 @@ def matches_platform(url, channel):
 
 def search(client, company, channel):
     site = f" site:{SITES[channel]}" if channel != "google" else ""
-    response = provider_get(client, BASE + "/google/", {
-        "query": f'"{company}" Jaipur{site}', "country": "in", "results": 5, "page": 0,
+    response = provider_get(client, SCRAPINGDOG_BASE + "/google/", {
+        "query": f'"{company}" Jaipur{site}', "country": "in", "page": 0,
     })
     data = response.json()
     rows = data.get("organic_data", data.get("organic_results", [] if "search_information" in data else None))
@@ -64,14 +63,14 @@ def search(client, company, channel):
 def direct_profile(client, channel, url, company):
     slug = urlsplit(url).path.rstrip("/").rsplit("/", 1)[-1]
     if channel == "instagram":
-        response = provider_get(client, BASE + "/scrape", {"url": url, "dynamic": "false"})
+        response = provider_get(client, SCRAPINGDOG_BASE + "/scrape", {"url": url, "dynamic": "false"})
         if not response.text.strip():
             raise ProviderFailure("Empty Instagram profile response.")
         return [{"url": url, "title": company, "excerpt": "", "verification": "official_link"}]
     if channel == "linkedin":
-        response = provider_get(client, BASE + "/profile", {"id": slug, "type": "company"})
+        response = provider_get(client, SCRAPINGDOG_BASE + "/profile", {"id": slug, "type": "company"})
     else:
-        response = provider_get(client, BASE + "/x/profile", {"profileId": slug})
+        response = provider_get(client, SCRAPINGDOG_BASE + "/x/profile", {"profileId": slug})
     data = response.json()
     if isinstance(data, list) and data:
         data = data[0]

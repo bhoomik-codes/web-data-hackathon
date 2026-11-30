@@ -309,11 +309,16 @@ def retrieve_scrapingdog(company, slug, expected=None):
 
 
 def retrieve(company, slug, key, expected=None):
-    endpoint, param, prefix = ("company", "company_id", "company") if company else ("person", "profile_id", "in")
+    if not slug:
+        raise HTTPException(422, "A LinkedIn profile ID is required for enrichment.")
+    endpoint, param, prefix = (
+        ("https://api.enrichmentapi.io/company", "company_id", "company") if company
+        else ("https://api.enrichmentapi.io/person", "profile_id", "in")
+    )
     source = f"https://www.linkedin.com/{prefix}/{slug}/"
     query = urlencode({param: slug, "api_key": key})
     try:
-        with build_opener(NoRedirect()).open(f"https://api.enrichmentapi.io/{endpoint}?{query}", timeout=45) as response:
+        with build_opener(NoRedirect()).open(f"{endpoint}?{query}", timeout=45) as response:
             body = response.read(2_000_001)
         if len(body) > 2_000_000:
             raise HTTPException(502, "The enrichment response exceeded the size limit.")
