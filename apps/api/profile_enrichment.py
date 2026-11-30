@@ -36,6 +36,11 @@ class NoRedirect(HTTPRedirectHandler):
         return None
 
 
+class EnrichmentAccessError(HTTPException):
+    def __init__(self):
+        super().__init__(503, "EnrichmentAPI denied access. Check the API key, account verification, or remaining credits.")
+
+
 def public_url(value):
     if not isinstance(value, str) or len(value) > 2048 or any(c.isspace() or ord(c) < 32 for c in value):
         return None
@@ -319,7 +324,7 @@ def retrieve(company, slug, key, expected=None):
         if error.code == 429:
             raise HTTPException(429, "The provider is busy. Try again later.") from None
         if error.code in (401, 402, 403):
-            raise HTTPException(503, "Enrichment credentials or provider credits are unavailable.") from None
+            raise EnrichmentAccessError() from None
         if error.code in (408, 504):
             raise HTTPException(504, "The provider timed out. Try again later.") from None
         raise HTTPException(502, "The enrichment provider could not complete the request.") from None
@@ -352,7 +357,7 @@ def enrich(entity_id):
         company, slug, saved = state
         cached = view_state(state)
         key = os.getenv("ENRICHMENT_API_KEY", "").strip()
-        if cached["fresh"] and (not key or cached["provider"] == "EnrichmentAPI"):
+        if cached["fresh"]:
             return cached
         discovered = not slug
         if discovered:
@@ -365,10 +370,15 @@ def enrich(entity_id):
         if not SCRAPINGDOG_KEY and not key:
             raise HTTPException(503, "Profile enrichment is not configured.")
         expected = entity if company and discovered else None
+        sections = None
+        provider = "EnrichmentAPI"
         if key:
-            sections = retrieve(company, slug, key, expected)
-            provider = "EnrichmentAPI"
-        else:
+            try:
+                sections = retrieve(company, slug, key, expected)
+            except EnrichmentAccessError:
+                if not SCRAPINGDOG_KEY:
+                    raise
+        if sections is None:
             sections = retrieve_scrapingdog(company, slug, expected)
             provider = "Scrapingdog"
         if saved is None:
