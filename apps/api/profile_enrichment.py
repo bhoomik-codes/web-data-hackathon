@@ -21,6 +21,7 @@ router = APIRouter()
 CHANNEL = "profile_enrichment"
 FOUNDER_LOOKUP_CHANNEL = "founder_serp"
 CACHE_TTL = timedelta(days=7)
+GOOGLE_INDIA = {"country": "in", "domain": "google.com", "location": "India", "language": "en"}
 FOUNDER_RELATIONSHIPS = ("founder_of", "cofounder_of", "cofounder_cto_of", "founded")
 CURATED = {
     "manthan-koolwal": "https://www.linkedin.com/in/manthan-koolwal-19639115a/",
@@ -207,8 +208,10 @@ def scrapingdog_profile(company, slug):
                 "id": slug, "type": "company" if company else "profile",
             })
         items = response.json()
-    except (ProviderFailure, ValueError):
-        raise HTTPException(502, "Scrapingdog could not retrieve this LinkedIn profile.") from None
+    except ProviderFailure as error:
+        raise HTTPException(502, f"Scrapingdog LinkedIn profile retrieval failed. {error}") from None
+    except ValueError:
+        raise HTTPException(502, "Scrapingdog returned an unreadable LinkedIn profile response.") from None
     data = items[0] if isinstance(items, list) and len(items) == 1 else items
     identity_field = "universal_name_id" if company else "public_identifier"
     if not isinstance(data, dict) or str(data.get(identity_field, "")).casefold() != slug:
@@ -223,7 +226,7 @@ def company_key(value):
 def discover_company(entity):
     query = " ".join(re.sub(r'[^\w &.-]', " ", entity.name).split())
     with httpx.Client(timeout=httpx.Timeout(18, connect=6)) as client:
-        results = structured_rows(client, "/google", {"query": f'"{query}" {entity.location} site:linkedin.com/company', "country": "in"},
+        results = structured_rows(client, "/google", {**GOOGLE_INDIA, "query": f'"{query}" {entity.location} site:linkedin.com/company'},
                                   "organic_results", "organic_data")
     candidates = set()
     for result in results[:10]:
@@ -244,7 +247,7 @@ def founder_linkedin_match(results, name, affiliations):
         slug = linkedin_id(result.get("link"), "in") or linkedin_id(result.get("redirect_link"), "in")
         title = f" {search_words(text_value(result.get('title')))} "
         evidence = title + search_words(text_value(result.get("snippet"))) + " "
-        if slug and f" {name} " in title and any(f" {term} " in evidence for term in affiliations):
+        if slug and f" {name} " in title and (not affiliations or any(f" {term} " in evidence for term in affiliations)):
             candidates.add(slug)
     return next(iter(candidates)) if len(candidates) == 1 else None
 
@@ -258,10 +261,10 @@ def discover_founder(db, entity):
     if not affiliations and (locality := search_words(entity.location.split(",")[0])):
         affiliations = [locality]
     name = search_words(entity.name)
-    if len(name.split()) < 2 or not affiliations:
+    if len(name.split()) < 2:
         return None
 
-    signature = [name, *affiliations]
+    signature = ["google-india", name, *affiliations]
     now = datetime.now(timezone.utc)
     # The lookup is reusable even if the enrichment provider rejects a later request.
     with Session.begin() as lookup_db:
@@ -270,9 +273,10 @@ def discover_founder(db, entity):
         if entry.get("query") == signature and now - snapshot.fetched_at < CACHE_TTL:
             return entry.get("profile_id")
         context = " OR ".join(f'"{term}"' for term in affiliations[:5])
+        query = f'"{name}"' + (f" ({context})" if context else "") + " site:linkedin.com/in/"
         with httpx.Client(timeout=httpx.Timeout(18, connect=6)) as client:
             results = structured_rows(client, "/google", {
-                "query": f'"{name}" ({context}) site:linkedin.com/in/', "country": "in",
+                **GOOGLE_INDIA, "query": query,
             }, "organic_results", "organic_data")
         slug = founder_linkedin_match(results, name, affiliations)
         if snapshot is None:
@@ -386,15 +390,17 @@ def enrich(entity_id, linkedin_url=None):
         if discovered and SCRAPINGDOG_KEY:
             try:
                 slug = discover_company(entity) if company else discover_founder(db, entity)
-            except ProviderFailure:
-                raise HTTPException(502, "LinkedIn discovery is temporarily unavailable.") from None
+            except ProviderFailure as error:
+                raise HTTPException(502, {"code": "linkedin_url_required",
+                    "message": f"LinkedIn search failed. {error} Enter the LinkedIn URL to continue."}) from None
         if not slug:
             raise HTTPException(422, {"code": "linkedin_url_required",
                                      "message": "No matching LinkedIn profile was found. Enter the profile URL to continue."})
         if not SCRAPINGDOG_KEY and not key:
             raise HTTPException(503, "Profile enrichment is not configured.")
-        expected = entity if linkedin_url is not None or company and discovered else None
+        expected = entity if linkedin_url is not None or discovered else None
         sections = None
+        denied = False
         provider = "EnrichmentAPI"
         if key:
             try:
@@ -402,8 +408,14 @@ def enrich(entity_id, linkedin_url=None):
             except EnrichmentAccessError:
                 if not SCRAPINGDOG_KEY:
                     raise
+                denied = True
         if sections is None:
-            sections = retrieve_scrapingdog(company, slug, expected)
+            try:
+                sections = retrieve_scrapingdog(company, slug, expected)
+            except HTTPException as error:
+                if not denied:
+                    raise
+                raise HTTPException(error.status_code, f"EnrichmentAPI denied access. {error.detail}") from None
             provider = "Scrapingdog"
         if saved is None:
             saved = db.get(EnrichmentSnapshot, (entity_id, CHANNEL))
