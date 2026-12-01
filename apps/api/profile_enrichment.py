@@ -409,13 +409,22 @@ def enrich(entity_id, linkedin_url=None):
                 if not SCRAPINGDOG_KEY:
                     raise
                 denied = True
+            except HTTPException as error:
+                if discovered and error.status_code == 404:
+                    raise HTTPException(422, {"code": "linkedin_url_required", "message":
+                        "EnrichmentAPI could not load the LinkedIn result. Enter the profile URL to continue."}) from None
+                raise
         if sections is None:
             try:
                 sections = retrieve_scrapingdog(company, slug, expected)
             except HTTPException as error:
-                if not denied:
-                    raise
-                raise HTTPException(error.status_code, f"EnrichmentAPI denied access. {error.detail}") from None
+                message = f"EnrichmentAPI denied access. {error.detail}" if denied else error.detail
+                if discovered and error.status_code in (404, 422, 502):
+                    raise HTTPException(error.status_code, {"code": "linkedin_url_required",
+                        "message": f"{message} If you have a different LinkedIn URL, enter it below."}) from None
+                if denied:
+                    raise HTTPException(error.status_code, message) from None
+                raise
             provider = "Scrapingdog"
         if saved is None:
             saved = db.get(EnrichmentSnapshot, (entity_id, CHANNEL))
