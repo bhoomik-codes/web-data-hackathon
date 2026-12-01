@@ -15,6 +15,7 @@ const groups = [
   ] },
   { title: "NODE0", links: [
     ["/entities/jaipur-startup-ecosystem", "Jaipur ecosystem"],
+    ["/architecture", "Architecture"],
     ["/sitemap", "Sitemap"],
   ] },
 ];

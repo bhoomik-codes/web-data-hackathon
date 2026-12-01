@@ -3,6 +3,7 @@ import { directoryRequest } from "./directory";
 export const mainSitemapPages = [
   { path: "/", label: "Home" },
   { path: "/discover", label: "Discover Jaipur" },
+  { path: "/architecture", label: "System architecture" },
 ];
 
 export async function publishedProfilePaths(): Promise<string[] | null> {

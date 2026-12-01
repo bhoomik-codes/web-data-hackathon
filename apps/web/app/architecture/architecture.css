@@ -1,0 +1,26 @@
+.architecture-heading {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: end;
+  gap: 1.25rem;
+  margin-bottom: 1.75rem;
+}
+.architecture-heading h1 { margin: .4rem 0 .6rem; }
+.architecture-heading .action-link { display: inline-flex; align-items: center; gap: .45rem; }
+.architecture-viewer {
+  display: block;
+  width: 100%;
+  height: clamp(25rem, 65vw, 48rem);
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: var(--round);
+}
+.architecture-systems {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 15rem), 1fr));
+  gap: 1.25rem;
+  margin-top: 1.5rem;
+}
+.architecture-systems article { border-top: 1px solid var(--line); padding-top: 1rem; }
+.architecture-systems h2 { font-size: 1.2rem; margin-bottom: .45rem; }
