@@ -22,6 +22,7 @@ from company_history import combine, editorial_report, consolidate_rounds
 from profile_enrichment import linkedin_id, scrapingdog_profile
 from database import Session
 from entity_research_providers import ProviderError, Providers, provider_config
+from historical_performance import METRICS as HISTORICAL_METRICS, performance_series, preserve_history
 from models import Claim, EnrichmentSnapshot, Entity, Source
 from research_worker import PageText
 
@@ -43,7 +44,7 @@ KINDS = Literal[
     "round_chart", "cumulative_chart", "distribution_chart", "trend_chart",
     "radar_chart", "comparison_chart", "overview", "founded", "website", "business_model",
     "leadership", "products", "customers", "mrr", "arr", "stores", "nondisclosure",
-    "profit", "market_size", "market_share", "industry_growth", "users", "offices", "job_openings",
+    "profit", "market_size", "market_share", "industry_growth", "users", "offices", "job_openings", "historical_insight",
 ]
 MONEY = {"round", "funding", "revenue", "valuation", "mrr", "arr", "profit", "market_size"}
 COUNTS = {"employees": "people", "markets": "countries", "stores": "stores", "users": "users",
@@ -63,6 +64,7 @@ class Extraction(BaseModel):
     lead_investors: list[str] = Field(default_factory=list)
     date_basis: Literal["closed", "announced", "reported"] = "reported"
     estimated: bool = False
+    reporting_basis: Literal["fiscal_year", "calendar_year", "quarter", "month", "unknown"] = "unknown"
     source: int
     quote: str = Field(description="Verbatim passage supporting this record.")
 
@@ -115,8 +117,33 @@ def presented_report(db, entity):
                          .where(Claim.entity_id == entity.id, Claim.status == "source_checked",
                                 Claim.field == "growth_history").order_by(Claim.id))
     sources, records = editorial_report(entity.name, history)
-    return combine(snapshot(db, entity.id), sources, records)
-
+    report = combine(snapshot(db, entity.id), sources, records)
+    if not report:
+        report = {"updated_at": None, "sources": [], "records": []}
+    # Researched company figures now render in one historical panel, including verified Deep Research observations.
+    cached = db.get(EnrichmentSnapshot, (entity.id, "deep_entity_research"))
+    research = (cached.results[0].get("report") or {}) if cached and cached.results else {}
+    imported = []
+    ids = {}
+    for kind, field in research.get("fields", {}).items():
+        if kind not in HISTORICAL_METRICS or field.get("status") != "verified":
+            continue
+        for proof in field.get("evidence", []):
+            if (not proof.get("verified") or proof.get("number") is None or not proof.get("unit")
+                    or not proof.get("period") or not source_url(proof.get("url")) or not proof.get("retrieved_at")
+                    or re.search(r"\b(?:forecast\w*|project(?:ed|ion\w*)|expected|estimat\w*|target\w*)\b",
+                                 proof.get("quote") or "", re.I)):
+                continue
+            key = (proof["url"], proof["retrieved_at"])
+            if key not in ids:
+                ids[key] = max((source["id"] for source in report["sources"]), default=0) + 1
+                report["sources"].append(dict(id=ids[key], url=proof["url"], title=proof["title"], publisher="",
+                                              published="", retrieved_at=proof["retrieved_at"], type="deep_research"))
+            imported.append(dict(kind=kind, value=proof["number"], unit=proof["unit"], period=proof["period"],
+                                 quality="reported", source=ids[key], company=entity.name, label=HISTORICAL_METRICS[kind],
+                                 amount=proof["value"], quote=proof["quote"]))
+    report["performance"] = performance_series(entity.name, report["records"] + imported)
+    return report if report["records"] or report["performance"] or report["updated_at"] else None
 
 def source_url(value):
     try:
@@ -199,6 +226,8 @@ Set date_basis to announced or closed only when the quote establishes that assoc
 Identify explicitly led rounds separately from participating investors. Never count components or extensions
 as additional rounds when a disclosed headline total already includes them. Use a separate valuation
 observation for post-round valuation. Mark only explicitly estimated numbers as estimated.
+For actual revenue and net profit, give a reporting_basis only if the quoted passage identifies the full
+fiscal year, calendar year, quarter or month. Keep partial periods separate.
 Use profit for net profit only, industry_growth for year-over-year industry revenue growth, and market_size
 for an explicitly named sector and geography. Keep exact job openings, offices, and users in separate series.
 Deduplicate syndicated rounds; omit round amounts if sources conflict. Use the round stage as
@@ -209,7 +238,11 @@ separate records. For these facts quote the actual supporting passage. Use store
 reported store counts. Keep MRR, ARR and actual recognized revenue as separate series.
 For nondisclosure emit a record only when a source explicitly says a named metric was undisclosed.
 Use the metric key as its label. Include no contact details. A news record summarizes a relevant
-funding headline. Include evidence-backed qualitative SWOT and one cautious explanation per
+funding headline. For historical_insight set label to the exact affected metric key (such as mrr,
+arr, customers, revenue, profit, or valuation). Link one verbatim passage about a dated business milestone,
+market condition, or performance change and explain its documented relevance in detail. Differentiate
+a reported relationship from a hypothesis, and do not claim an undocumented cause.
+Include evidence-backed qualitative SWOT and one cautious explanation per
 supported chart kind where possible. Qualitative explanations must not introduce financial
 figures or assert missing information. Return only the structured report."""
     config = provider_config()
@@ -400,6 +433,9 @@ def validate_records(records, subject, sources):
         name = subject if primary else peers[name.casefold()]
         if not phrase(name, quote):
             continue
+        if item.kind == "historical_insight" and (label not in HISTORICAL_METRICS or not item.period
+                or not parse_period(clean(item.period, 40), quote)):
+            continue
         if item.kind == "news" and source["type"] != "news":
             continue
         if item.kind == "nondisclosure" and (
@@ -429,9 +465,6 @@ def validate_records(records, subject, sources):
             # Titles are also displayed directly. Qualitative text cannot substitute for numeric evidence.
             if re.search(r"[\d$€£₹%]", label):
                 label = source["title"] if item.kind == "news" else item.kind.capitalize()
-        key = (item.kind, name, period, label.casefold() if item.kind in {"news", "acquisition",
-               "partnership", "expansion", "launch"} else "", item.source if item.kind in {"news", "round"} else 0,
-               label.casefold() if item.kind == "round" else "")
         detail = clean(item.detail, 450)
         if item.kind in NUMERIC:
             detail = ""
@@ -450,6 +483,26 @@ def validate_records(records, subject, sources):
             basis = "reported"
         if basis == "announced" and not re.search(r"\bannounc", quote, re.I):
             basis = "reported"
+        reporting_basis = item.reporting_basis
+        basis_patterns = {
+            "fiscal_year": r"\bfiscal year\b|\bfinancial year\b|\bFY[ -]?\d{2,4}\b",
+            "calendar_year": r"\bcalendar year\b",
+            "quarter": r"\bquarter\b|\bQ[1-4]\b",
+            "month": r"\b(?:monthly|month ended|month of)\b",
+        }
+        partial_period = re.search(
+            r"\b(?:year[ -]to[ -]date|YTD|(?:first|last|past)\s+(?:\d+|one|two|three|four|five|six|seven|eight|nine|ten|eleven)"
+            r"\s+(?:months?|weeks?|days?)|(?:[1-9]|1[01]|three|six|nine)[ -]months?\s+ended)\b", quote, re.I
+        )
+        shorter_period = (reporting_basis in {"fiscal_year", "calendar_year"}
+                          and re.search(r"\b(?:quarter|Q[1-4]|half[ -]year|H[12]|month (?:of|ended))\b", quote, re.I))
+        if reporting_basis != "unknown" and (
+            partial_period or shorter_period or not re.search(basis_patterns[reporting_basis], quote, re.I)
+        ):
+            reporting_basis = "unknown"
+        key = (item.kind, name, period, label.casefold() if item.kind in {"news", "acquisition",
+               "partnership", "expansion", "launch", "historical_insight"} else "", item.source if item.kind in {"news", "round", "historical_insight"} else 0,
+               label.casefold() if item.kind == "round" else "", reporting_basis if item.kind in NUMERIC else "")
         row = {
             "kind": item.kind, "company": name, "label": label, "detail": detail,
             "period": period, "value": value, "unit": unit,
@@ -457,7 +510,7 @@ def validate_records(records, subject, sources):
             if value is not None else "",
             "investors": list(dict.fromkeys(clean(i, 100) for i in item.investors[:12] if phrase(clean(i, 100), quote))),
             "source": item.source, "quote": quote, "lead_investors": leads,
-            "date_basis": basis, "quality": "estimated" if item.estimated else "reported",
+            "date_basis": basis, "reporting_basis": reporting_basis, "quality": "estimated" if item.estimated else "reported",
         }
         if key in accepted:
             prior = accepted[key]
@@ -513,6 +566,27 @@ def reserve(entity_id, *, force=False):
         return None, (context, sources)
 
 
+def historical_serp(plan, company_query):
+    config = provider_config()
+    if not config.search_key or config.search not in {"serpapi", "serper"}:
+        return []
+
+    async def run():
+        async with httpx.AsyncClient(timeout=httpx.Timeout(15, connect=6), follow_redirects=False) as client:
+            # This pass is dedicated to the configured SERP provider. The normal Scrapingdog
+            # plan already supplies fallback web results, so avoid paying for a duplicate call.
+            providers = Providers(client, config._replace(scrapingdog=""))
+            groups = await asyncio.gather(
+                *(providers.search(company_query + " " + plan[key][1])
+                  for key in ("historic_financials", "historic_operations")),
+                return_exceptions=True,
+            )
+            return [dict(item, type="search", publisher="", published="")
+                    for batch in groups if isinstance(batch, list) for item in batch]
+
+    return asyncio.run(run())
+
+
 def refresh(entity_id, keys, *, force=False):
     cached, work = reserve(entity_id, force=force)
     if cached:
@@ -531,15 +605,20 @@ def refresh(entity_id, keys, *, force=False):
         "workforce": ("google/", "(employee headcount OR workforce OR open roles)", False),
         "operating": ("google/", "(customers OR active users OR store count OR offices)", False),
         "market": ("google/", "(market share OR industry revenue growth OR market size) " + context["sector"], False),
+        "historic_financials": ("google/", "(historical revenue OR ARR OR MRR OR audited financial disclosure OR net profit)", False),
+        "historic_operations": ("google/", "(founder interview OR customer milestone OR headcount OR hiring history)", False),
+        "historic_news": ("google_news", "(revenue milestone OR product launch OR hiring OR expansion)", True),
         "linkedin": ("google/", "site:linkedin.com/company", False),
         "competitors": ("google/", "competitors alternatives " + context["sector"], False),
     }
     with ThreadPoolExecutor(max_workers=6) as pool:
         requests = {field: pool.submit(search, keys[0], endpoint, company_query + " " + terms, news)
                     for field, (endpoint, terms, news) in plan.items()}
+        serp = pool.submit(historical_serp, plan, company_query)
         coverage = {}
         results = []
         linkedin_sources = []
+        historic_pages = []
         for field, future in requests.items():
             try:
                 batch = future.result()
@@ -550,16 +629,24 @@ def refresh(entity_id, keys, *, force=False):
             if field == "linkedin":
                 linkedin_sources = batch
             else:
+                if field.startswith("historic_"):
+                    historic_pages.extend(item for item in batch if phrase(subject, item["title"] + " " + item["excerpt"]))
                 results.extend(item for item in batch if not plan[field][2]
                                or phrase(subject, item["title"] + " " + item["excerpt"]))
-        if all(status == "failed" for status in coverage.values()):
+        supplemental_history = [
+            item for item in serp.result() if phrase(subject, item["title"] + " " + item["excerpt"])
+        ]
+        results.extend(supplemental_history)
+        historic_pages.extend(supplemental_history)
+        if all(status == "failed" for status in coverage.values()) and not supplemental_history:
             raise HTTPException(502, "Scrapingdog searches failed. Any saved evidence is still available.")
         official = context["official_websites"]
         hosts = {urlsplit(url).netloc for url in official if urlsplit(url).scheme == "https"}
         for url in official[:2]:
             results.append(dict(url=url, title=subject + " official website", excerpt="", publisher=subject,
                                 published="", type="website"))
-        pages = list({item["url"]: item for item in results if urlsplit(item["url"]).netloc in TRUSTED_NEWS_HOSTS | hosts}.values())
+        pages = list({item["url"]: item for item in [*historic_pages, *results]
+                      if urlsplit(item["url"]).netloc in TRUSTED_NEWS_HOSTS | hosts}.values())
         jobs = [pool.submit(article_excerpt, keys[0], page, hosts) for page in pages[:3]]
         for job in jobs:
             job.result()
@@ -634,6 +721,7 @@ def refresh(entity_id, keys, *, force=False):
         if not row:
             row = EnrichmentSnapshot(entity_id=entity_id, channel=CHANNEL)
             db.add(row)
+        report = preserve_history(row.results[0] if row.results else None, report)
         row.fetched_at = finished
         row.results = [report]
     return report

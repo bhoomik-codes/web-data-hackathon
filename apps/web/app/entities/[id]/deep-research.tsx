@@ -147,8 +147,8 @@ function PeerCharts({ peers }: { peers: Peer[] }) {
   </article>;
 }
 
-export function DeepResearch({ initial, entityId, csrf, name, relations }: {
-  initial: ResearchState | null; entityId: string; csrf?: string; name: string;
+export function DeepResearch({ initial, entityId, csrf, name, relations, company }: {
+  initial: ResearchState | null; entityId: string; csrf?: string; name: string; company?: boolean;
   relations: { id: string; name: string; relationship: string }[];
 }) {
   const [report, setReport] = useState(initial);
@@ -201,7 +201,7 @@ export function DeepResearch({ initial, entityId, csrf, name, relations }: {
   const linkedin = linkedinField?.status === "verified" ? linkedinField.evidence[0]?.value : undefined;
   const imageField = report?.fields.photo ?? report?.fields.logo;
   const image = imageField?.status === "verified" ? imageField.evidence[0]?.value : undefined;
-  const plots = fields.flatMap(([key, field]) => {
+  const plots = company ? [] : fields.flatMap(([key, field]) => {
     if (field.status !== "verified" || !numeric.has(key)) return [];
     const usable = field.evidence.filter(proof => proof.verified && proof.period && proof.number !== null && proof.unit && inRange(proof.period, from, to));
     return Array.from(new Set(usable.map(proof => proof.unit!)), unit => ({
@@ -254,7 +254,7 @@ export function DeepResearch({ initial, entityId, csrf, name, relations }: {
         </dd>
       </div>)}</dl>
     </details>}
-    {fields.some(([key, field]) => numeric.has(key) && field.evidence.some(proof => proof.period && proof.number !== null)) &&
+    {(!company && plots.length > 0 || events.length > 0 || from || to) &&
       <div className="deep-date-filter">
         <label>History from <input type="date" value={from} onChange={event => setFrom(event.target.value)} /></label>
         <label>History to <input type="date" value={to} onChange={event => setTo(event.target.value)} /></label>

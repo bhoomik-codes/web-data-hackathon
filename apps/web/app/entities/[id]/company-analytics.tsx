@@ -1,11 +1,12 @@
 "use client";
 
 import Link from "next/link";
-import { useEffect, useId, useState, type ReactNode } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import {
-  Area, AreaChart, Bar, BarChart, CartesianGrid, Cell, Legend, Line, LineChart, Pie, PieChart, Scatter, ScatterChart,
+  Bar, BarChart, CartesianGrid, Cell, Legend, Line, LineChart, Pie, PieChart, Scatter, ScatterChart,
   PolarAngleAxis, PolarGrid, Radar, RadarChart, ResponsiveContainer, Tooltip, XAxis, YAxis,
 } from "recharts";
+import { FactualCumulativeFunding, HistoricalPerformance, type HistoricalSeries } from "./historical-performance";
 import "./company-analytics.css";
 
 type Evidence = {
@@ -19,7 +20,7 @@ type Observation = {
   date_basis?: "announced" | "closed" | "reported" | "announcement_coverage";
 };
 
-type Report = { updated_at: string | null; sources: Evidence[]; records: Observation[]; coverage?: Record<string, string>; warning?: string | null };
+type Report = { updated_at: string | null; sources: Evidence[]; records: Observation[]; performance?: HistoricalSeries[]; coverage?: Record<string, string>; warning?: string | null };
 export type AnalyticsState = {
   configured: boolean; report: Report | null;
   job_status?: "queued" | "running" | "completed" | "failed"; job_error?: string;
@@ -39,7 +40,6 @@ const colors = ["var(--accent)", "#b98467", "#808da9", "#669f94", "#9b87ac", "#b
 const number = new Intl.NumberFormat("en-IN", { maximumFractionDigits: 2 });
 const compact = new Intl.NumberFormat("en-IN", { notation: "compact", maximumFractionDigits: 1 });
 const compareMetrics = metrics.filter(([key]) => ["funding", "revenue", "profit", "employees", "growth", "markets", "stores", "valuation", "market_share"].includes(key));
-const trendMetrics = metrics.filter(([key]) => !["funding", "markets"].includes(key));
 const factLabels: Record<string, string> = {
   overview: "Overview", founded: "Founded", website: "Website", business_model: "Business model",
   leadership: "Leadership and founders", products: "Products and services", customers: "Customers",
@@ -77,14 +77,13 @@ function Citation({ source, quote }: { source?: Evidence; quote?: string }) {
 function Chart({
   title, type, points, unit, insight, sources, note, accessibleRows,
 }: {
-  title: string; type: "area" | "line" | "bar" | "pie" | "radar" | "scatter"; points: Point[]; unit?: string;
+  title: string; type: "bar" | "pie" | "radar" | "scatter"; points: Point[]; unit?: string;
   insight?: Observation; sources: Map<number, Evidence>; note?: string;
   accessibleRows?: { name: string; value: string; source: number }[];
 }) {
-  const gradient = useId();
   const format = (value: number) => `${number.format(value)}${unit === "%" ? "%" : unit ? ` ${unit}` : ""}`;
   const margin = { top: 14, right: 18, bottom: 8, left: 8 };
-  const timeAxis = type === "area" || type === "line" || type === "scatter";
+  const timeAxis = type === "scatter";
   const tickDate = (value: number) => new Date(value).toISOString().slice(0, 10);
   const tooltip = <Tooltip
     labelFormatter={(value, payload) => timeAxis && typeof value === "number" ?
@@ -112,17 +111,6 @@ function Chart({
       }} />
       <Scatter name={title} data={points} fill="var(--accent)" isAnimationActive={false} />
     </ScatterChart>,
-    area: <AreaChart data={points} margin={margin} accessibilityLayer>
-      <defs><linearGradient id={gradient} x1="0" y1="0" x2="0" y2="1">
-        <stop offset="0%" stopColor="var(--accent)" stopOpacity={0.42} />
-        <stop offset="100%" stopColor="var(--accent)" stopOpacity={0.04} />
-      </linearGradient></defs>
-      {grid}{x}{y}{tooltip}
-      <Area type="stepAfter" name={title} dataKey="value" dot strokeWidth={2} stroke="var(--accent)" fill={`url(#${gradient})`} isAnimationActive={false} />
-    </AreaChart>,
-    line: <LineChart data={points} margin={margin} accessibilityLayer>{grid}{x}{y}{tooltip}
-      <Line name={title} dataKey="value" strokeWidth={2} stroke="var(--accent)" isAnimationActive={false} />
-    </LineChart>,
     bar: <BarChart data={points} margin={margin} accessibilityLayer>{grid}{x}{y}{tooltip}
       <Bar name={title} dataKey="value" fill="var(--accent)" radius={[4, 4, 0, 0]} isAnimationActive={false} />
     </BarChart>,
@@ -293,39 +281,24 @@ export function CompanyAnalytics({ entityId, company, initial, csrf }: {
     const year = row.period!.slice(0, 4);
     annual.set(year, { name: year, value: (annual.get(year)?.value ?? 0) + row.value!, source: row.source });
   }
-  const through = [...funded].sort((a, b) => endOfPeriod(a.period!).localeCompare(endOfPeriod(b.period!)));
-  let total = 0;
-  const cumulativeByPeriod = new Map<string, Point>();
-  for (const row of through) {
-    const end = endOfPeriod(row.period!);
-    total += row.value!;
-    cumulativeByPeriod.set(end, { name: row.period!, value: total, source: row.source, time: Date.parse(end) });
+  const exactFunding = primary.filter(row => row.kind === "round" && row.unit === currency && isDisclosed(row)
+    && row.period?.length === 10 && (row.date_basis === "announced" || row.date_basis === "closed")).sort(byDate);
+  const totalByDate = new Map<string, { date: string; amount: number; cumulative: number; label: string; sources: number[] }>();
+  let capital = 0;
+  for (const row of exactFunding) {
+    const date = row.period!;
+    const prior = totalByDate.get(date);
+    capital += row.value!;
+    totalByDate.set(date, { date, amount: (prior?.amount ?? 0) + row.value!, cumulative: capital,
+      label: prior ? prior.label + ", " + row.label : row.label,
+      sources: [...new Set([...(prior?.sources ?? []), ...(row.source_ids ?? [row.source])])] });
   }
-  const cumulative = [...cumulativeByPeriod.values()];
+  const datedCumulative = [...totalByDate.values()].filter(point => (!from || point.date >= from) && (!to || point.date <= to));
   const byStage = new Map<string, Point>();
   for (const row of funded) {
     const previous = byStage.get(row.label);
     byStage.set(row.label, { name: row.label, value: (previous?.value ?? 0) + row.value!, source: row.source });
   }
-  const trends = trendMetrics.flatMap(([kind, label]) => {
-    const dated = historic.filter(row => row.kind === kind && row.period && isDisclosed(row)).sort(byDate);
-    const units = [...new Set(dated.map(row => row.unit))];
-    return units.flatMap(unit => {
-      const distinct = new Map(dated.filter(row => row.unit === unit).map(row => [row.period!, row]));
-      if (distinct.size < 2) return [];
-      const points = [...distinct.values()].map(row => ({
-        name: row.period!, value: row.value!, source: row.source, time: Date.parse(startOfPeriod(row.period!)),
-      }));
-      const first = points.at(-2)!;
-      const last = points.at(-1)!;
-      const exactSeries = ["employees", "mrr", "arr", "stores", "customers", "users", "offices", "valuation"].includes(kind)
-        || (["revenue", "profit"].includes(kind) && first.name.length === 4 && last.name.length === 4);
-      const change = exactSeries && first.value > 0 ? 100 * (last.value - first.value) / first.value : null;
-      const note = change === null ? undefined :
-        `${number.format(change)}% change from ${first.name} to ${last.name} across the two latest comparable observations.`;
-      return [{ kind, label, unit: unit ?? undefined, points, note }];
-    });
-  });
   const peers = records.filter(row => row.kind === "competitor" && row.company !== company).slice(0, 8);
   const names = [company, ...peers.filter(row => selectedPeers === null || selectedPeers.includes(row.company)).map(row => row.company)];
   const compared = records.filter(row => names.includes(row.company));
@@ -452,15 +425,14 @@ export function CompanyAnalytics({ entityId, company, initial, csrf }: {
         <Chart title="Annual disclosed funding" type="bar" points={[...annual.values()]} unit={currency} sources={sources}
           note="Sum of disclosed rounds by calendar year in the selected window."
           accessibleRows={funded.map(row => ({ name: row.period! + " · " + row.label, value: row.amount, source: row.source }))} />
-        <Chart title="Cumulative disclosed funding" type="area" points={cumulative} unit={currency} sources={sources}
-          note="Running sum of disclosed rounds in this window. Month- and year-only records enter the series at the end of their disclosed period."
-          accessibleRows={funded.map(row => ({ name: row.period! + " · " + row.label, value: row.amount, source: row.source }))}
-          insight={insight("cumulative_chart")} />
+        {currency && <FactualCumulativeFunding points={datedCumulative} unit={currency} sources={sources} />}
         <Chart title="Funding distribution by stage" type="pie" points={[...byStage.values()]} unit={currency} sources={sources}
           accessibleRows={funded.map(row => ({ name: row.label, source: row.source, value: row.amount }))} insight={insight("distribution_chart")} /></>}
-        {trends.map(series => <Chart key={series.kind + series.unit} title={series.label + " history"} type="line"
-          points={series.points} unit={series.unit} note={series.note} sources={sources} insight={insight("trend_chart")} />)}
       </div>
+
+      {!!report.performance?.length && <HistoricalPerformance series={report.performance} sources={sources} from={from} to={to}
+        milestones={developments.filter(row => row.period && sources.get(row.source)?.checked_on)
+          .map(row => ({ period: row.period!, label: row.label, source: row.source }))} />}
 
       <div className="analytics-grid">
         {rounds.length > 0 && <article className="analytics-panel"><h3>Funding timeline</h3>

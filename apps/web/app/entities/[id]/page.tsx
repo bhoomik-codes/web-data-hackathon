@@ -189,7 +189,7 @@ export default async function EntityProfile({ params, searchParams }: {
         <CompanyAnalyticsSection key={entity.id} id={entity.id} name={entity.name} />
       </Suspense>}
       {!newsTab && <Suspense fallback={<p role="status">Loading research coverage…</p>}>
-        <DeepResearchSection id={entity.id} name={entity.name} csrf={account?.csrf}
+        <DeepResearchSection id={entity.id} name={entity.name} csrf={account?.csrf} company={startup}
           relations={[...entity.founders, ...entity.related]} />
       </Suspense>}
       <div className="profile-columns">
@@ -249,10 +249,10 @@ export default async function EntityProfile({ params, searchParams }: {
   );
 }
 
-async function DeepResearchSection({ id, name, csrf, relations }: {
-  id: string; name: string; csrf?: string; relations: Relationship[];
+async function DeepResearchSection({ id, name, csrf, relations, company }: {
+  id: string; name: string; csrf?: string; relations: Relationship[]; company: boolean;
 }) {
   const response = await directoryRequest(`/api/v1/entities/${encodeURIComponent(id)}/deep-research`, new URLSearchParams());
   const initial: ResearchState | null = response?.ok ? await response.json() : null;
-  return <DeepResearch key={id} initial={initial} entityId={id} name={name} csrf={csrf} relations={relations} />;
+  return <DeepResearch key={id} initial={initial} entityId={id} name={name} csrf={csrf} relations={relations} company={company} />;
 }

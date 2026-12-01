@@ -49,6 +49,21 @@ class CompanyAnalyticsTests(TestCase):
         self.assertIsNone(disputed[0]["value"])
         self.assertEqual(disputed[0]["source_ids"], [1, 2])
 
+    def test_revenue_reporting_scopes_preserve_distinct_observations(self):
+        examples = [
+            ("fiscal_year", "USD 20 million", "Example reported revenue of USD 20 million for fiscal year 2023."),
+            ("quarter", "USD 5 million", "Example reported revenue of USD 5 million in Q4 2023."),
+            ("fiscal_year", "USD 10 million", "Example reported revenue of USD 10 million for the first six months of fiscal year 2023."),
+            ("month", "USD 2 million", "Example reported revenue of USD 2 million for the month of March 2023."),
+        ]
+        records = [Extraction(kind="revenue", company="Example", label="Revenue", source=i, quote=quote,
+                    period="2023", amount=amount, reporting_basis=basis)
+                   for i, (basis, amount, quote) in enumerate(examples, 1)]
+        sources = [{"title": "Report", "excerpt": quote, "type": "news"} for _, _, quote in examples]
+        accepted = validate_records(records, "Example", sources)
+        self.assertEqual({row["reporting_basis"]: row["value"] for row in accepted},
+                         {"fiscal_year": 20000000, "quarter": 5000000, "unknown": 10000000, "month": 2000000})
+
     @patch("company_analytics.httpx.get")
     def test_news_response_retains_source_metadata(self, get):
         url = "https://example.com/news"

@@ -19,6 +19,7 @@ class Milestone(BaseModel):
 
 
 METRICS = {
+    "Monthly revenue threshold": ("monthly_revenue_min", "Reported monthly revenue threshold"),
     "Monthly recurring revenue": ("mrr", "Monthly recurring revenue"),
     "Annual recurring revenue": ("arr", "Annual recurring revenue"),
     "Team size milestone (lower bound)": ("employees_min", "Reported minimum team size"),
